@@ -169,6 +169,7 @@ sup.fn { color: var(--accent); cursor: help; font-size: .72em; padding: 0 1px; }
 .refs li { font-size: 14px; color: var(--ink-2); margin: 6px 0; }
 .math { overflow-x: auto; margin: 0 0 18px; }
 footer { max-width: var(--wide-col); margin: 80px auto 0; padding: 24px 16px 60px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--ink-3); }
+footer .maker { display: inline-block; margin-top: 8px; font-weight: 600; color: var(--ink-2); }
 @media (max-width: 560px) {
   body { font-size: 16px; }
   .title-block { margin-top: 32px; }
