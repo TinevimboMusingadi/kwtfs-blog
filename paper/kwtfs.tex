@@ -1,0 +1,191 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\graphicspath{{../img/}}
+\captionsetup{font=small,labelfont=bf}
+\input{numbers}
+
+\newcommand{\mjev}{\textsc{jev}}
+\newcommand{\mdirect}{\textsc{direct}}
+\newcommand{\mcot}{\textsc{cot}}
+
+\title{Knowing When to Think, Measured:\\Capability-Calibrated Labels and a Regret Reward\\Teach Language Models When to Reason}
+\author{Tinevimbo Musingadi\\\small Independent research\\\small\url{https://github.com/TinevimboMusingadi/kwtfs-public}}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A single language model can answer a multiple-choice question in a one-step decision that generates no text, in a short direct answer, or after brief reasoning. We train one model to choose among these modes per question, with the choice written as a mode tag that a runtime executes natively. Two ingredients make this work. First, routing labels are \emph{measured on the model itself}: every training question is answered in every mode, and the label is the mode with the best accuracy minus a token price. Between Qwen3-4B and Qwen3-8B, \NLabelChanged{} of {\NItems} identical questions change their best mode, so labels cannot be assigned from the question alone. Second, GRPO is shaped by a \emph{regret reward} that charges the policy for the measured utility its chosen mode gave up. On Qwen3-8B with three seeds per arm, the regret reward beats outcome-only RL by {\NCiTest} accuracy points on a sealed test set, {\NCiOod} on out-of-distribution sources, and {\NCiHard} on a harder out-of-distribution split. Its seeds agree to within about one point everywhere. Outcome-only RL leaves the model's mode habits exactly where supervised fine-tuning put them; the regret reward teaches it to reason when a question is harder than it looks, and that rule transfers to unseen questions. A single-cache runtime turns the token savings into latency: letting the model choose is {\NLatSaving} faster than always reasoning at batch size one.
+\end{abstract}
+
+\section{Introduction}
+
+Reinforcement learning with verifiable rewards has made long chains of thought the default way for language models to answer \cite{openai2024reason,deepseek2025r1}, and test-time compute is now something to scale \cite{snell2024}. Always reasoning has a cost: models write paragraphs for questions that need none \cite{chen2024overthinking,sui2025survey}. Current fixes put the decision outside the model, as a user-controlled thinking switch \cite{qwen3} or a router between a fast and a slow model \cite{openai2025gpt5card,ong2024routellm}, or they train a think/no-think switch with length-aware rewards \cite{fang2025thinkless,zhang2025adaptthink,wu2025arm,lou2025adacot}.
+
+We study the decision inside one network and ask what a good training signal for it looks like. Our model answers every question by first writing a tag, \texttt{<mode:jev>}, \texttt{<mode:direct>} or \texttt{<mode:cot>}, and the runtime executes the chosen mode natively. In the \mjev{} mode nothing is generated: one forward pass scores the option letters. Because each option letter is a single token, the whole policy, including which mode, any reasoning and which letter, is a distribution over token sequences, and stock token-level GRPO \cite{shao2024deepseekmath} can train it.
+
+Our contributions are:
+\begin{enumerate}
+\item \textbf{Measured, model-relative labels.} We label each question by profiling the model in every mode, and show that the labels shift substantially with model size and after supervised fine-tuning (\S\ref{sec:labels}).
+\item \textbf{A regret reward that makes routing RL work.} Adding a decaying penalty on the utility regret of the chosen mode gives large, seed-stable gains over outcome-only GRPO at 8B, most of all out of distribution, where outcome-only RL never changes when the model reasons (\S\ref{sec:main}).
+\item \textbf{A runtime in which a one-step decision costs one step.} One KV cache serves the tag, the decision and any generation, and routing becomes {\NLatSaving} faster than always reasoning (\S\ref{sec:latency}).
+\end{enumerate}
+
+\section{Method}
+
+\paragraph{Modes and native runtime.} The system prompt names the three modes and carries a control line, \texttt{Mode: auto} or a forced mode. The model writes \texttt{<genre:$g$><mode:$m$>}. For \mjev, the runtime reads the logits of the shown option letters at the next position and takes the argmax; for \mdirect, it generates a short answer (at most 48 tokens); for \mcot, it generates reasoning (at most 256 tokens), which may end in an answer or hand off to a one-step decision.
+
+\paragraph{Capability profiling and labels.} For every question $x$ and feasible mode $m$, we estimate the model's accuracy $p_m(x)$, from four samples for \mdirect{} and \mcot{} and the exact gold-letter probability for \mjev, and its mean generated tokens $t_m(x)$. The utility is $U_m(x) = p_m(x) - \lambda\, t_m(x)$ with $\lambda = 5\times10^{-4}$, and the label is $\arg\max_m U_m(x)$. Two quality gates are checked before training. \emph{Stability} requires that two disjoint halves of the samples agree on clear-winner questions. \emph{Headroom} requires that a cross-fitted per-question router beat the best per-kind rule.
+
+\paragraph{Supervised fine-tuning.} Half of the SFT examples teach \emph{obedience}: each question rendered in every mode under a forced control. The other half teach \emph{routing}: the measured best mode under \texttt{Mode: auto}. Reasoning bodies are self-distilled from the model's own correct samples.
+
+\paragraph{GRPO reward.} The reward sums four terms. \emph{Correctness} is 1 for a valid, correct answer. \emph{Format} gives $+0.1$ for a valid answer and $-0.2$ for an invalid one, and $-1$ if a forced mode is not obeyed. \emph{Token cost} is $-5\times10^{-4}$ per token, charged only on correct answers, because charging wrong answers too lets short-and-wrong beat long-and-wrong. \emph{Route regret} is
+\begin{equation}
+r_{\text{regret}} = -\beta_k \bigl(\max_{m'} \hat U_{m'}(x) - \hat U_{m}(x)\bigr),
+\end{equation}
+where $m$ is the chosen mode, $\hat U$ are per-mode utility estimates for the prompt, and $\beta_k$ fades linearly from $0.5$ to 0 over the first 60\% of training, after which real outcomes alone decide. The utilities $\hat U$ come either from a linear probe that reads the base model's final prompt hidden state and is trained on the base-model profile, cross-fitted so that a prompt's utility never comes from a probe trained on it (arm E3b), or from profiling the SFT model directly (arm E7). Outcome-only RL (arm E2) zeroes the regret term. 30\% of RL prompts force a mode so that obedience cannot decay.
+
+\paragraph{Single-cache runtime.} The first runtime decoded a header, parsed the tag and re-encoded the prompt for the chosen mode. The fast path prefills once and decodes greedily until the tag closes; for \mjev{} it reads the option logits at the next step, and other modes continue in the same cache. It is a pure \texttt{jax.jit} function of the split model weights, with the KV cache donated so updates happen in place.
+
+\section{Experimental setup}
+
+\paragraph{Models and training.} Qwen3-8B and Qwen3-4B \cite{qwen3} with LoRA \cite{hu2021lora} (rank 16, all projection matrices), trained in Tunix \cite{tunix}. 8B GRPO runs on four TPU v6e chips: 150 steps of 4 prompts $\times$ 8 samples, learning rate $3\times10^{-5}$ with cosine decay, KL weight 0.02, temperature 1.0, checkpoints every 5 steps. Evaluation uses one model per run, greedy decoding, and the same prompts for every arm.
+
+\paragraph{Data.} {\NItems} single-turn questions in six kinds: comparisons, knowledge (ARC \cite{clark2018arc}, OpenBookQA \cite{mihaylov2018obqa}, CommonsenseQA \cite{talmor2019csqa}), decisions (the BEV decision mix \cite{biswas_bevdata}), scoring rules, arithmetic, and word problems (GSM8K \cite{cobbe2021gsm8k}, AQuA \cite{ling2017aqua}). Procedural tasks have difficulty knobs. Splits are made after near-duplicate removal: a sealed in-distribution test set; an OOD set (an unseen decision domain and longer arithmetic); and, new for 8B, a \emph{hard OOD} set of 7--8-digit multi-step arithmetic, two-threshold scoring rules and 8--9-digit comparisons. The hard OOD set was built after training and seen by no model.
+
+\paragraph{Statistics.} Three seeds per arm for E2 and E3b at 8B, and five at 4B. We report seed means and standard deviations, a paired bootstrap over questions of the seed-averaged accuracy and utility (95\% intervals), and an exact one-sided permutation test over seeds. With 3 vs 3 seeds the smallest attainable $p$ is $1/20 = 0.05$.
+
+\section{Results}
+
+\subsection{Labels depend on the model}\label{sec:labels}
+
+Table~\ref{tab:labels} compares the measured labels of the two models on identical questions. The 8B model is more accurate in every mode, and more so in the fast modes, so every kind of question drifts towards fewer reasoning labels. The 8B model never needs to reason to compare two numbers. The totals hide the churn underneath: \NLabelChanged{} of questions change their best mode, in both directions ({\NCotToJev} move from \mcot{} to \mjev, and {\NJevToCot} the other way). The 8B labels pass both gates: stability {\NStability}, and headroom {\NHeadroom} utility over the best per-kind rule.
+
+\begin{table}[t]
+\centering\small
+\caption{Measured best-mode shares (percent, \mjev{} / \mdirect{} / \mcot) on the same {\NItems} questions, and mean accuracy per mode.}
+\label{tab:labels}
+\begin{tabular}{lcc}
+\toprule
+kind of question & Qwen3-4B & Qwen3-8B \\
+\midrule
+\NLabelRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+Labels also go stale within one model. After SFT we re-profiled the 8B model on the {\NOnpN} RL prompts: \NOnpChanged{} change their best mode (agreement {\NOnpAgree}). Accuracy rises in every mode: \mjev{} {\NOnpBaseJev}$\to${\NOnpSftJev}, \mdirect{} {\NOnpBaseDirect}$\to${\NOnpSftDirect}, and \mcot{} {\NOnpBaseCot}$\to${\NOnpSftCot}.
+
+\subsection{The regret reward at 8B}\label{sec:main}
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\caption{Qwen3-8B, accuracy with the model choosing its mode (mean $\pm$ s.d.\ in points over 3 seeds). ``Always reason'' is the E3b models forced into \mcot. The last two columns are paired bootstrap 95\% intervals for E3b $-$ E2 on accuracy (points) and utility. The exact permutation $p$ is 0.05 on every split, the minimum for 3 vs 3 seeds.}
+\label{tab:main}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+split ($n$) & SFT & E2 outcome only & E3b + regret & always reason & $\Delta$ accuracy & $\Delta$ utility \\
+\midrule
+\NMainRows
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{v3-seeds-light.png}
+\caption{Each dot is one RL seed of Qwen3-8B; bars are seed means; the dashed line is the E3b models forced to always reason.}
+\label{fig:seeds}
+\end{figure}
+
+Table~\ref{tab:main} and Figure~\ref{fig:seeds} give the main result. The regret reward wins on every split by a wide margin, and its seeds are tight: the standard deviation is {\NSdEthreebTest} points on test against {\NSdEtwoTest} for outcome only. In distribution, routing matches always-reasoning ({\NAccEthreebTest} vs {\NCotAccEthreebTest}). Out of distribution it beats always-reasoning ({\NAccEthreebOod} vs {\NCotAccEthreebOod}), because some unfamiliar questions are answered better by a one-step decision than by a chain of thought. Mean generated tokens are in Table~\ref{tab:tokens}.
+
+\begin{table}[t]
+\centering\small
+\caption{Mean generated tokens per question (model chooses, except the last column).}
+\label{tab:tokens}
+\begin{tabular}{lcccc}
+\toprule
+split & SFT & E2 & E3b & E3b, always reason \\
+\midrule
+\NTokenRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Mechanism: outcome-only RL does not learn when to think.} Table~\ref{tab:mix} shows the modes the models choose out of distribution. All three E2 seeds keep the SFT model's proportions almost exactly. A reward that checks only the final answer cannot tell a lucky one-step guess from a good decision, so it never pushes the model to reason more where reasoning pays. The regret reward charges for the utility given up. Its model moves to reasoning on {\NMixEthreebHardCot} of hard OOD questions and reaches {\NAccEthreebHard}, against {\NCotAccEthreebHard} when forced to always reason. The rule it learned, to reason when a question is harder than its kind suggests, transfers to questions it has never seen.
+
+\begin{table}[t]
+\centering\small
+\caption{Chosen-mode shares (percent, \mjev{} / \mdirect{} / \mcot) and accuracy out of distribution. E2 and E3b are 3-seed means; E7 is one seed.}
+\label{tab:mix}
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{2}{c}{OOD} & \multicolumn{2}{c}{hard OOD} \\
+model & modes & accuracy & modes & accuracy \\
+\midrule
+\NMixRows
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{v3-curves-light.png}
+\caption{Training rollouts, one seed per arm (20-step moving average).}
+\label{fig:curves}
+\end{figure}
+
+\paragraph{Training dynamics.} Figure~\ref{fig:curves} shows the training rollouts. Outcome-only RL peaks mid-run and slides back (\NCurveEtwoMid{} over steps 61--90, \NCurveEtwoLate{} over 121--150). With the regret term the rollouts hold near the peak (\NCurveEthreebLate{}) while the share of reasoning rises to {\NCurveEthreebCot}, against {\NCurveEtwoCot} for outcome only.
+
+\paragraph{On-policy labels (preliminary).} E7 replaces the probe utilities with utilities measured on the SFT model. With one seed it is level with E3b on test ({\NAccEsevenTest}, {\NTokEsevenTest} tokens, vs {\NAccEthreebTest}, {\NTokEthreebTest} tokens) and OOD ({\NAccEsevenOod} vs {\NAccEthreebOod}). It reasons less on hard OOD ({\NMixEsevenHardCot} vs {\NMixEthreebHardCot}) and scores {\NAccEsevenHard}. More seeds are needed before drawing a conclusion. E7 also changes two things at once, on-policy versus base labels and measured versus probe utilities, although at 4B measured and probe utilities gave the same result.
+
+\subsection{Replication at 4B}
+
+At 4B, with five seeds per arm, the same comparison gives:
+
+\begin{center}\small
+\begin{tabular}{lccccc}
+\toprule
+split & E2 outcome only & E3b + regret & always reason & $\Delta$ & perm.\ $p$ \\
+\midrule
+\NVtwoRows
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent The direction and the stability effect match: seed spread is {\NVtwoSdRatio}$\times$ smaller with the regret term on test, and routing saves {\NVtwoTokSaving} of tokens against always reasoning. The out-of-distribution gain is much smaller at 4B. Three of these ten 4B runs were affected by the resume bug described in \S\ref{sec:limits}; they trained from the SFT weights for roughly half their steps.
+
+\subsection{Latency}\label{sec:latency}
+
+On one TPU v6e chip at batch size one, over 160 test questions, the trained E3b model takes {\NLatFastAuto}\,s per question when it chooses its own mode and {\NLatFastCot}\,s when forced to reason, a {\NLatSaving} saving. The old runtime took {\NLatOldAuto}\,s and {\NLatOldCot}\,s. A one-step decision now costs {\NLatFastJev}\,s instead of {\NLatOldJev}\,s ({\NLatJevSpeedup}$\times$). The two runtimes choose the same mode on {\NParityMode} of questions and the same final letter on {\NParityLetter}.
+
+\section{Limitations}\label{sec:limits}
+
+\paragraph{Seeds and scope.} We have three seeds per arm at 8B and one for E7; 300-step runs, which would show whether outcome-only RL eventually catches up, were not run. The one-step mode applies only to questions with options. Both model sizes are from the Qwen3 family.
+
+\paragraph{A resume bug.} Spot TPU runs resume from checkpoints. Tunix restores the latest checkpoint while constructing the trainer, and our script loaded the SFT starting weights after that, so a resumed run silently restarted from SFT weights at the resumed step. At 8B this affected two regret-arm seeds; we found it because one of them evaluated identically to the SFT model. We fixed the bug and re-ran both from scratch. Every 8B number above comes from runs that trained all 150 steps in one segment. At 4B, three of the ten runs in the replication table were resumed mid-run and are therefore under-trained; we report them as run.
+
+\paragraph{Labels and price.} All results use $\lambda = 5\times10^{-4}$ per token. The labels, and hence the reward, depend on this price.
+
+\section{Conclusion}
+
+Which mode a question needs is a property of the question \emph{and} the model, so routing labels should be measured on the model being trained. A reward that charges for the measured utility a mode choice gives up turns those labels into a learning signal that outcome-only RL lacks. At 8B, this makes the model reason more where reasoning pays, including on questions unlike anything in training, while staying fast on everything else.
+
+\paragraph{Reproducibility and cost.} Code, configurations and evaluation scripts are at \url{https://github.com/TinevimboMusingadi/kwtfs-public} (branch \texttt{v3}). Every number in this paper is generated from the saved evaluation outputs. The full 8B study, including failed attempts, cost about \$62 of spot TPU and VM time.
+
+\input{refs}
+
+\end{document}
