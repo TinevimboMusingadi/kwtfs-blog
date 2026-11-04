@@ -1,0 +1,190 @@
+<h2 id="intro"><span class="sec">§ 1</span>Does it scale?</h2>
+
+<p>In the <a href="../">first post</a> I taught Qwen3-4B to choose, question by question, between three ways of answering:</p>
+
+<ul>
+<li><span class="mode jev">&lt;mode:jev&gt;</span>: a one-step decision that reads the option letters and generates nothing;</li>
+<li><span class="mode direct">&lt;mode:direct&gt;</span>: a short direct answer;</li>
+<li><span class="mode cot">&lt;mode:cot&gt;</span>: brief reasoning first.</li>
+</ul>
+
+<p>The routing labels were measured on the model itself, and a regret reward made reinforcement learning stable. One model is one data point, though. This post repeats the recipe on <b>Qwen3-8B</b> {{cite:qwen3}}, trained with GRPO {{cite:shao2024deepseekmath}} in Tunix {{cite:tunix}} on spot TPU v6e chips. It also tackles three weaknesses the first post admitted to:</p>
+
+<ol>
+<li><b>One model size.</b> Does the method, and its stability across seeds, hold at 8B?</li>
+<li><b>Stale labels.</b> The labels came from the <em>base</em> model, but supervised training changes what the model can do. Do labels re-measured on the trained model help?</li>
+<li><b>The fast path was not fast.</b> A one-step decision should cost one forward pass. The old runtime took more than a second for it.</li>
+</ol>
+
+<p class="callout">The short answer: <b>yes, and more clearly than at 4B.</b> With the regret reward, all three 8B seeds land within a point of each other on every split. They beat outcome-only RL by {{n:res.test.cmp.paired_acc|ci_pp}} on the sealed test set, {{n:res.ood.cmp.paired_acc|ci_pp}} out of distribution, and {{n:res.ood_hard.cmp.paired_acc|ci_pp}} on a new, harder out-of-distribution split. Outcome-only RL never learns to think harder on unfamiliar questions; the regret reward does.</p>
+
+
+<h2 id="labels"><span class="sec">§ 2</span>The same questions, a bigger model: labels move</h2>
+
+<p>The recipe starts by measuring the model, not by labelling questions. Qwen3-8B answered every one of the same {{n:labels.n_items|int}} questions in every mode it could use: four samples each for direct answers and reasoning, plus the exact probability for the one-step decision. Each question's label is the mode with the best utility: accuracy minus a small price per generated token.</p>
+
+<p>Because the questions are identical across the two models, the labels can be compared item by item. Here is the share of each label, in percent, within each kind of question:</p>
+
+<table>
+<tr><th>kind of question</th><th>4B: one-step / direct / reason</th><th>8B: one-step / direct / reason</th></tr>
+<tr><td>comparisons</td><td class="n">{{n:labels.share.b4.compare.jev|pct0}} / {{n:labels.share.b4.compare.direct|pct0}} / {{n:labels.share.b4.compare.cot|pct0}}</td><td class="n"><b>{{n:labels.share.b8.compare.jev|pct0}} / {{n:labels.share.b8.compare.direct|pct0}} / {{n:labels.share.b8.compare.cot|pct0}}</b></td></tr>
+<tr><td>knowledge</td><td class="n">{{n:labels.share.b4.knowledge.jev|pct0}} / {{n:labels.share.b4.knowledge.direct|pct0}} / {{n:labels.share.b4.knowledge.cot|pct0}}</td><td class="n">{{n:labels.share.b8.knowledge.jev|pct0}} / {{n:labels.share.b8.knowledge.direct|pct0}} / {{n:labels.share.b8.knowledge.cot|pct0}}</td></tr>
+<tr><td>decisions</td><td class="n">{{n:labels.share.b4.decision.jev|pct0}} / {{n:labels.share.b4.decision.direct|pct0}} / {{n:labels.share.b4.decision.cot|pct0}}</td><td class="n">{{n:labels.share.b8.decision.jev|pct0}} / {{n:labels.share.b8.decision.direct|pct0}} / {{n:labels.share.b8.decision.cot|pct0}}</td></tr>
+<tr><td>scoring rules</td><td class="n">{{n:labels.share.b4.rubric.jev|pct0}} / {{n:labels.share.b4.rubric.direct|pct0}} / {{n:labels.share.b4.rubric.cot|pct0}}</td><td class="n">{{n:labels.share.b8.rubric.jev|pct0}} / {{n:labels.share.b8.rubric.direct|pct0}} / {{n:labels.share.b8.rubric.cot|pct0}}</td></tr>
+<tr><td>arithmetic</td><td class="n">{{n:labels.share.b4.arith.jev|pct0}} / {{n:labels.share.b4.arith.direct|pct0}} / {{n:labels.share.b4.arith.cot|pct0}}</td><td class="n">{{n:labels.share.b8.arith.jev|pct0}} / {{n:labels.share.b8.arith.direct|pct0}} / {{n:labels.share.b8.arith.cot|pct0}}</td></tr>
+<tr><td>word problems</td><td class="n">{{n:labels.share.b4.wordproblem.jev|pct0}} / {{n:labels.share.b4.wordproblem.direct|pct0}} / {{n:labels.share.b4.wordproblem.cot|pct0}}</td><td class="n">{{n:labels.share.b8.wordproblem.jev|pct0}} / {{n:labels.share.b8.wordproblem.direct|pct0}} / {{n:labels.share.b8.wordproblem.cot|pct0}}</td></tr>
+</table>
+
+<p>Every kind of question drifts a little <em>away</em> from reasoning as the model grows; the 8B model never needs to reason to compare two numbers. Its accuracy rises in every mode, and more in the fast modes than in reasoning:</p>
+
+<ul>
+<li>one-step decision: {{n:labels.mean_p.b4.jev|p3}} → {{n:labels.mean_p.b8.jev|p3}};</li>
+<li>direct answer: {{n:labels.mean_p.b4.direct|p3}} → {{n:labels.mean_p.b8.direct|p3}};</li>
+<li>reasoning: {{n:labels.mean_p.b4.cot|p3}} → {{n:labels.mean_p.b8.cot|p3}}.</li>
+</ul>
+
+<p>The totals hide how much moves underneath. <b>{{n:labels.changed|pct0}} of questions change their best mode between 4B and 8B</b>, and in both directions: {{n:labels.cot_to_jev|int}} go from "reason" to "decide in one step", and {{n:labels.jev_to_cot|int}} go the other way. A label assigned once, from the question alone, would be wrong for one of the two models on about one question in five. That is the strongest evidence yet for the first post's central claim: which mode a question needs depends on the question <em>and the model</em>, so it has to be measured.</p>
+
+<p>The label-quality checks pass at 8B. Two halves of the samples agree on {{n:labels.stability|p3}} of clear-winner questions, and a per-question router, cross-fitted so noise cannot flatter it, beats the best per-kind rule by {{n:labels.headroom|p3}} utility.</p>
+
+
+<h2 id="stale"><span class="sec">§ 3</span>Labels go stale after fine-tuning</h2>
+
+<p>Supervised fine-tuning teaches the model the mode tags, and it also makes the model better. After SFT I re-measured the 8B model on the {{n:onpolicy.n|int}} RL prompts:</p>
+
+<ul>
+<li><b>{{n:onpolicy.changed|pct0}} of RL prompts change their best mode</b> between the base model and the SFT model;</li>
+<li>accuracy rises in every mode: one-step {{n:onpolicy.mean_p.base.jev|p3}} → {{n:onpolicy.mean_p.sft.jev|p3}}, direct {{n:onpolicy.mean_p.base.direct|p3}} → {{n:onpolicy.mean_p.sft.direct|p3}}, reasoning {{n:onpolicy.mean_p.base.cot|p3}} → {{n:onpolicy.mean_p.sft.cot|p3}}.</li>
+</ul>
+
+<p>So a regret reward computed from base-model labels steers about one prompt in seven towards a mode that is no longer the best one for the model being trained. That motivates a third RL arm, <b>E7</b>, which uses <em>on-policy</em> labels measured on the SFT model. §6 shows what it does.</p>
+
+
+<h2 id="result"><span class="sec">§ 4</span>The headline: the regret reward replicates at 8B</h2>
+
+<p>The RL recipe is unchanged from 4B: GRPO, 150 steps, 4 prompts × 8 samples, with 30% of prompts forcing a mode so the mode switches stay obedient. Two main arms, three seeds each:</p>
+
+<ul>
+<li><b>E2, outcome only:</b> reward for a correct, well-formed answer;</li>
+<li><b>E3b, + regret:</b> the same, minus the measured utility the chosen mode gave up relative to the best mode for that question.</li>
+</ul>
+
+<p>Every model is scored on three held-out sets with the model choosing its own mode: the sealed test set ({{n:res.test.cmp.n_items|int}} questions), out-of-distribution sources ({{n:res.ood.cmp.n_items|int}}), and a new <b>hard OOD</b> split ({{n:res.ood_hard.cmp.n_items|int}} questions: 7–8-digit multi-step arithmetic, two-threshold scoring rules, and 8–9-digit comparisons), built after training and never seen by any model.</p>
+
+<figure class="wide">
+<img class="fig-light" src="../img/v3-seeds-light.png" alt="Dot plot: accuracy of each seed, outcome-only vs regret, on three splits.">
+<img class="fig-dark" src="../img/v3-seeds-dark.png" alt="Dot plot: accuracy of each seed, outcome-only vs regret, on three splits.">
+<figcaption><b>Figure 1. Three seeds per arm, three held-out splits.</b> Each dot is one RL seed with the model choosing its own mode; the bar is the seed mean. The dashed line is the same E3b models forced to always reason. With the regret reward the seeds sit on top of each other, and on hard OOD the model nearly matches always-reasoning while choosing for itself.</figcaption>
+</figure>
+
+<table>
+<tr><th>split</th><th>SFT</th><th>E2, outcome only</th><th>E3b, + regret</th><th>E3b − E2 (95% CI)</th></tr>
+<tr><td>test</td><td class="n">{{n:res.test.arm.sft.acc_mean|pct1}}</td><td class="n">{{n:res.test.arm.e2.acc_mean|pct1}} ± {{n:res.test.arm.e2.acc_sd|pts1}}</td><td class="n"><b>{{n:res.test.arm.e3b.acc_mean|pct1}}</b> ± {{n:res.test.arm.e3b.acc_sd|pts1}}</td><td class="n">{{n:res.test.cmp.paired_acc|ci_pp}}</td></tr>
+<tr><td>OOD</td><td class="n">{{n:res.ood.arm.sft.acc_mean|pct1}}</td><td class="n">{{n:res.ood.arm.e2.acc_mean|pct1}} ± {{n:res.ood.arm.e2.acc_sd|pts1}}</td><td class="n"><b>{{n:res.ood.arm.e3b.acc_mean|pct1}}</b> ± {{n:res.ood.arm.e3b.acc_sd|pts1}}</td><td class="n">{{n:res.ood.cmp.paired_acc|ci_pp}}</td></tr>
+<tr><td>hard OOD</td><td class="n">{{n:res.ood_hard.arm.sft.acc_mean|pct1}}</td><td class="n">{{n:res.ood_hard.arm.e2.acc_mean|pct1}} ± {{n:res.ood_hard.arm.e2.acc_sd|pts1}}</td><td class="n"><b>{{n:res.ood_hard.arm.e3b.acc_mean|pct1}}</b> ± {{n:res.ood_hard.arm.e3b.acc_sd|pts1}}</td><td class="n">{{n:res.ood_hard.cmp.paired_acc|ci_pp}}</td></tr>
+</table>
+
+<p>Accuracy with the model choosing its mode, as the mean ± standard deviation over 3 seeds, in points. The confidence interval is a paired bootstrap over questions of the seed-averaged accuracy. With three seeds per arm, the exact one-sided permutation test over seeds can go no lower than 1/20; it reaches that floor, p = {{n:res.test.cmp.perm_p_one_sided|f2}}, on every split. On utility (accuracy minus the token price) the gap is {{n:res.test.cmp.paired_utility|ci_u}} on test and {{n:res.ood_hard.cmp.paired_utility|ci_u}} on hard OOD.</p>
+
+<p>Three things stand out:</p>
+
+<ul>
+<li><b>Stability replicates.</b> At 4B the regret arm's seeds spread over less than a point while outcome-only wandered by several. At 8B the regret seeds spread by {{n:res.test.arm.e3b.acc_sd|pts1}} points on test, against {{n:res.test.arm.e2.acc_sd|pts1}} for outcome only.</li>
+<li><b>Routing matches always-reasoning in distribution.</b> On test, E3b choosing for itself scores {{n:res.test.arm.e3b.acc_mean|pct1}}, against {{n:res.test.arm.e3b.cot_acc_mean|pct1}} for the same models forced to reason. It does that with {{n:res.test.arm.e3b.tokens_mean|f1}} generated tokens on average, against {{n:res.test.arm.e3b.cot_tokens|f1}}.</li>
+<li><b>Out of distribution, routing beats always-reasoning.</b> On OOD, E3b's own choices score {{n:res.ood.arm.e3b.acc_mean|pct1}}, against {{n:res.ood.arm.e3b.cot_acc_mean|pct1}} when forced to reason. Some of these questions are answered better by a one-step decision than by a chain of thought, and the model knows which.</li>
+</ul>
+
+
+<h2 id="mix"><span class="sec">§ 5</span>What the regret reward actually teaches</h2>
+
+<p>The hard OOD split shows the mechanism most clearly. Its questions look like familiar kinds, but they are harder than anything in training. Here is the mode each model chooses on them:</p>
+
+<figure class="wide">
+<img class="fig-light" src="../img/v3-mix-light.png" alt="Stacked bars: share of one-step, direct and reasoning answers on hard OOD for SFT, E2, E3b and E7.">
+<img class="fig-dark" src="../img/v3-mix-dark.png" alt="Stacked bars: share of one-step, direct and reasoning answers on hard OOD for SFT, E2, E3b and E7.">
+<figcaption><b>Figure 2. Mode choice on the hard OOD split</b> (3-seed means for E2 and E3b, a single seed for E7). Outcome-only RL keeps exactly the SFT model's habits. With the regret reward the model switches to reasoning on two thirds of these questions, and accuracy jumps by {{n:res.ood_hard.cmp.paired_acc|ci_pp}}.</figcaption>
+</figure>
+
+<p>Outcome-only RL does not change <em>when</em> the model thinks. On both OOD splits, all three E2 seeds choose modes in almost exactly the SFT model's proportions: one-step {{n:res.ood_hard.arm.e2.mix.jev|pct0}} vs SFT {{n:res.ood_hard.arm.sft.mix.jev|pct0}} on hard OOD. A reward that only checks the final answer cannot distinguish a lucky one-step guess from a good decision, so it never pushes the model to reason more where reasoning pays.</p>
+
+<p>The regret reward does make that distinction, because it charges the model for the utility it gave up. The model learns a <em>general</em> rule, "when the question is harder than it looks, reason", and that rule transfers to questions it has never seen. E3b reasons on {{n:res.ood_hard.arm.e3b.mix.cot|pct0}} of hard OOD questions, reaching {{n:res.ood_hard.arm.e3b.acc_mean|pct1}}, against {{n:res.ood_hard.arm.e3b.cot_acc_mean|pct1}} when forced to always reason.</p>
+
+<figure class="wide">
+<img class="fig-light" src="../img/v3-curves-light.png" alt="Line charts of rollout accuracy and reasoning share over 150 GRPO steps for three arms.">
+<img class="fig-dark" src="../img/v3-curves-dark.png" alt="Line charts of rollout accuracy and reasoning share over 150 GRPO steps for three arms.">
+<figcaption><b>Figure 3. Training dynamics</b> (one seed per arm, 20-step moving average of the training rollouts). Outcome-only RL peaks mid-run and slides back, from {{n:curves.e2.acc_61_90|pct1}} over steps 61–90 to {{n:curves.e2.acc_121_150|pct1}} over steps 121–150. The regret arm holds near its peak ({{n:curves.e3b.acc_121_150|pct1}}) and learns to reason more: {{n:curves.e3b.cot_last30|pct0}} of rollouts in the last 30 steps, against {{n:curves.e2.cot_last30|pct0}} for outcome only.</figcaption>
+</figure>
+
+
+<h2 id="onpolicy"><span class="sec">§ 6</span>On-policy labels: promising, not yet proven</h2>
+
+<p>E7 uses the labels re-measured on the SFT model (§3). It has only one seed so far, so read it as a pointer rather than a result:</p>
+
+<table>
+<tr><th>split</th><th>E3b, base-model labels (3 seeds)</th><th>E7, on-policy labels (1 seed)</th></tr>
+<tr><td>test</td><td class="n">{{n:res.test.arm.e3b.acc_mean|pct1}}, {{n:res.test.arm.e3b.tokens_mean|f1}} tokens</td><td class="n">{{n:res.test.arm.e7.acc_mean|pct1}}, {{n:res.test.arm.e7.tokens_mean|f1}} tokens</td></tr>
+<tr><td>OOD</td><td class="n">{{n:res.ood.arm.e3b.acc_mean|pct1}}</td><td class="n">{{n:res.ood.arm.e7.acc_mean|pct1}}</td></tr>
+<tr><td>hard OOD</td><td class="n">{{n:res.ood_hard.arm.e3b.acc_mean|pct1}}</td><td class="n">{{n:res.ood_hard.arm.e7.acc_mean|pct1}}</td></tr>
+</table>
+
+<p>On test and OOD, E7 is level with E3b and generates fewer tokens. On hard OOD it reasons less often ({{n:res.ood_hard.arm.e7.mix.cot|pct0}} vs {{n:res.ood_hard.arm.e3b.mix.cot|pct0}}) and scores lower. One reading: on-policy labels are more accurate for the training distribution, and so slightly more confident that the fast path is fine, which is the wrong bias for questions much harder than training. Settling this needs more seeds.</p>
+
+
+<h2 id="fast"><span class="sec">§ 7</span>A one-step decision that costs one step</h2>
+
+<p>The first runtime was built for batched scoring, not serving. To answer a question it decoded a short header, read the mode tag, and then re-encoded the whole prompt for the chosen mode, so a one-step decision paid for a generate call <em>and</em> a second prefill. The new path keeps one KV cache for the whole answer: prefill once, and decode greedily until the mode tag closes. For a decision, it reads the option-letter logits from the very next step; direct answers and reasoning keep decoding in the same cache.</p>
+
+<div class="diary">
+<div><span class="tag">Broke</span><span>The first version of the fast path was <em>slower</em> per token than the library sampler. The JAX wrapper I used re-walked the entire 8B module graph in Python on every call, about 100 ms per step.</span></div>
+<div><span class="tag">Fixed</span><span>Splitting the model once and jitting a pure function of its weights, with the KV cache donated so it updates in place.</span></div>
+</div>
+
+<figure>
+<img class="fig-light" src="../img/v3-latency-light.png" alt="Bar chart: mean seconds per question for routing and always-reason, old runtime and fast path.">
+<img class="fig-dark" src="../img/v3-latency-dark.png" alt="Bar chart: mean seconds per question for routing and always-reason, old runtime and fast path.">
+<figcaption><b>Figure 4. Batch-1 latency of the trained E3b model</b> on one TPU v6e chip, over 160 test questions. With the fast path, letting the model choose is {{n:latency.e3b_speedup_vs_cot|pct0}} faster than always reasoning, and {{n:latency.e3b_fast_vs_old|f1}}× faster than the old runtime.</figcaption>
+</figure>
+
+<p>A one-step decision now takes {{n:latency.e3b_s0.fast.auto.per_mode_mean_s.jev|f2}} s, against {{n:latency.e3b_s0.old.auto.per_mode_mean_s.jev|f2}} s before ({{n:latency.jev_fast_vs_old|f1}}× faster). The two runtimes pick the same mode for {{n:latency.e3b_s0.parity.same_mode|pct0}} of questions and the same final answer letter for {{n:latency.e3b_s0.parity.same_final_letter|pct1}}; the rare differences come from how the tag boundary is tokenized.</p>
+
+
+<h2 id="bug"><span class="sec">§ 8</span>A bug worth confessing</h2>
+
+<p>Spot TPUs are cheap because they can be taken back at any moment. Every run therefore checkpoints every 5 steps and resumes after a preemption. When the first three-seed results came in, two of the regret seeds looked oddly weak: one scored almost exactly like the SFT model and chose modes in identical proportions.</p>
+
+<div class="diary">
+<div><span class="tag">Found</span><span>Tunix restores the latest checkpoint while it <em>builds</em> the trainer. My script loaded the SFT starting weights <em>after</em> that, so every resumed run silently restarted from the SFT weights at the resumed step. One seed's final segment re-exported pure SFT weights; its adapter differed from SFT by at most 4 × 10<sup>-6</sup>. Another seed effectively trained for 90 of its 150 steps.</span></div>
+<div><span class="tag">Fixed</span><span>The starting weights are now loaded only for a fresh run. Both seeds were re-run from scratch, and every number on this page comes from runs that trained all 150 steps in a single segment.</span></div>
+</div>
+
+<p>The same code ran in the first post's experiments, and three of its ten RL seeds were resumed mid-run. Those seeds trained on SFT weights for roughly half their steps, which mostly makes them <em>less</em> trained rather than wrong; the clean seeds tell the same story. A correction for that post is in progress.</p>
+
+
+<h2 id="cost"><span class="sec">§ 9</span>What scaling cost, in practice</h2>
+
+<p>The experiment is cheap; getting it to run was the hard part.</p>
+
+<ul>
+<li><b>Hardware.</b> 8B GRPO does not fit on TPU v5e (16 GB per chip): on 4 chips the training step runs out of memory by 12 MB, and offloading idle model copies to the host works at about 220 s per step. TPU v6e (32 GB per chip) runs a step in 11–20 s, and a 150-step run on 4 chips takes about 40 minutes of training.</li>
+<li><b>Spot capacity is the real constraint.</b> On bad days v6e spot VMs were reclaimed after 12–20 minutes. Checkpointing every 5 steps instead of 25 turned "lose everything" into "lose a few steps", once resuming actually resumed (§8).</li>
+<li><b>Supervision has to live in the cloud.</b> Running the relaunch logic from a laptop failed in every way a laptop can fail. A small always-on VM now runs the queue and mirrors its logs to storage. It stops everything, itself included, when nothing has trained for hours, at a budget, after repeated failures, or at a deadline.</li>
+<li><b>Total:</b> about $62 of TPU and VM time for everything on this page, including every failed attempt.</li>
+</ul>
+
+
+<h2 id="limits"><span class="sec">§ 10</span>Limitations and what is next</h2>
+
+<ul>
+<li><b>Three seeds per arm.</b> The effects are large and the seeds tight, but an exact permutation test over 3 vs 3 seeds can go no lower than p = 0.05.</li>
+<li><b>E7 has one seed</b>, so the on-policy label question is open.</li>
+<li><b>No 300-step runs.</b> Whether outcome-only RL eventually catches up given more steps is untested.</li>
+<li><b>Multiple-choice questions only</b> for the one-step mode. Open-ended questions can only use direct answers or reasoning.</li>
+<li><b>One model family.</b> Both sizes are Qwen3.</li>
+</ul>
+
+<p>Related work also trains models to decide when to think, usually with length penalties or outcome rewards on a think/no-think switch {{cite:fang2025thinkless,zhang2025adaptthink,wu2025arm,lou2025adacot}}. The difference here is the measured, per-model label behind the regret term, together with a one-step mode that generates nothing.</p>
+
+<p>The recipe now holds at two model sizes, and its central idea has sharper evidence than before. A question's best mode depends on the model, so it has to be measured, and rewarding the model for the utility it gives up teaches a rule that transfers to questions it has never seen.</p>
+
+<h2 id="refs"><span class="sec">§</span>References</h2>
+<!--REFERENCES-->

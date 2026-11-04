@@ -179,3 +179,13 @@ footer .maker { display: inline-block; margin-top: 8px; font-weight: 600; color:
 
 /* Figures keep a readable minimum width and scroll sideways inside their own box. */
 .fig { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+
+/* Static figures rendered in both themes (v3 post). */
+figure img.fig-light, figure img.fig-dark { width: 100%; height: auto; display: block; }
+figure img.fig-dark { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) figure img.fig-light { display: none; }
+  :root:not([data-theme="light"]) figure img.fig-dark { display: block; }
+}
+:root[data-theme="dark"] figure img.fig-light { display: none; }
+:root[data-theme="dark"] figure img.fig-dark { display: block; }
