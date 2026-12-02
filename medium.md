@@ -2,6 +2,22 @@
 
 *Tinevimbo Musingadi · October 2026 · [interactive version with all figures](https://tinevimbomusingadi.github.io/kwtfs-blog/)*
 
+## Abstract
+
+Language models now tend to reason before every answer, even when a question needs no thought. We train one small model, Qwen3-4B with a LoRA adapter, to decide *per question* how much to think. It has three choices: a one-step decision that generates no text and reads the answer off the option-letter logits; a short direct answer; or brief reasoning. The model announces its choice with a mode tag as the first thing it writes, and the runtime executes that mode natively. Because each option letter is a single token, the whole policy is a distribution over token sequences, and stock GRPO can train it.
+
+Two ingredients make this work. First, **routing labels are measured on the model itself**. Each of 12,998 questions is answered in every mode, and its label is the mode with the best accuracy minus a token price. An earlier version that assigned labels from the question type never beat always-reasoning. Second, a **regret reward** charges the policy for the measured utility its chosen mode gave up. On 799 sealed test questions, learned routing scores 88.6%, against 88.5% when the same weights always reason, and uses 31% fewer tokens. Over five RL seeds, the regret reward gives 88.6% ± 0.3 accuracy, against 85.7% ± 3.2 for outcome-only RL (one-sided permutation p = 0.008). A linear probe on the prompt's hidden state predicts, before anything is generated, whether each mode will succeed (AUROC 0.87–0.90).
+
+> **The idea.** Fast or slow is a decision the model should make itself, question by question, and the decision should be learned from what *this* model can actually do.
+>
+> **What we did.** We measured the model in every mode, taught the mode tags as switches with SFT, then used GRPO with a regret reward so the model learns when reasoning pays.
+>
+> **What we found.** The model matches always-reasoning accuracy with about a third fewer tokens, and the regret reward makes the result stable across seeds where outcome-only RL is not.
+>
+> **Read next.** [Part 2: the same recipe at 8B](v3/), with three seeds per arm, a harder out-of-distribution test, and a runtime where a one-step decision costs one step.
+
+**Update, November 2026.** While working on part 2 we found a checkpoint-resume bug: three of the ten RL seeds behind the seed comparison above were under-trained. The other seeds tell the same story, and part 2's results come from clean runs only ([details](v3/#bug)).
+
 ## § 1 Introduction
 
 Ask a person whether 5,975 is bigger than 5,974 and they answer instantly. Ask them how many parcels are left after two depots each receive 6,063 and dispatch 3, and they slow down and work it out. Kahneman called these System 1 and System 2 [1]. What matters for us is less the two systems than the switch between them. Thinking slowly costs effort, so people only do it when the fast answer is not good enough.
